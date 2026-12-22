@@ -36,3 +36,30 @@ export function normalize(raw){if(!raw||raw.version!==1||typeof raw.days!=='obje
  return d}
 export function productFood(p){const n=p?.nutriments||{};if(n['energy-kcal_100g']==null)return null;return{name:(p.product_name_en||p.product_name||'Unnamed product')+(p.brands?' · '+p.brands:''),portion:'100 g',kcal:num(n['energy-kcal_100g']),protein:num(n.proteins_100g),carbs:num(n.carbohydrates_100g),fat:num(n.fat_100g),fiber:num(n.fiber_100g),source:'Open Food Facts • verify label',basis:'100g',incomplete:n.proteins_100g==null||n.carbohydrates_100g==null||n.fat_100g==null}}
 export function maintenance(p){const age=num(p.age),kg=num(p.weight),cm=num(p.height),f=num(p.activity);if(age<18||kg<=0||cm<=0||f<1||!['male','female'].includes(p.sex))return null;return Math.round((10*kg+6.25*cm-5*age+(p.sex==='male'?5:-161))*f/10)*10}
+
+// A read/write IndexedDB transaction serializes across tabs on this origin.
+// The token is deliberately separate from the portable backup schema.
+export class StaleDiaryError extends Error {
+ constructor(){super('Another Stride window saved newer data. Nothing from this window was saved.');this.name='StaleDiaryError'}
+}
+export function recordToken(record){
+ if(record==null)return 'empty';
+ if(typeof record.__writeToken==='string'&&record.__writeToken)return 'token:'+record.__writeToken;
+ return 'legacy:'+JSON.stringify(record);
+}
+export function compareAndSave(db,snapshot,expectedToken){
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction('storage','readwrite'),store=tx.objectStore('storage');
+  const next=uid();let problem;
+  tx.oncomplete=()=>resolve('token:'+next);
+  tx.onabort=()=>reject(problem||tx.error||new Error('Local write aborted.'));
+  tx.onerror=()=>{}; // Abort is the final result, including request errors.
+  const req=store.get('state');
+  req.onsuccess=()=>{
+   try{
+    if(recordToken(req.result)!==expectedToken){problem=new StaleDiaryError();tx.abort();return}
+    store.put({...snapshot,__writeToken:next},'state');
+   }catch(e){problem=e;try{tx.abort()}catch{reject(e)}}
+  }
+ })
+}

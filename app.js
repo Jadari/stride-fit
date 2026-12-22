@@ -1,6 +1,6 @@
-import {uid,dateKey,addDays,num,round,esc as E,MEALS,nutrients,NAMES,totals,recipeTotal,fresh,blankDay,normalize,productFood,maintenance} from './core.js';
+import {uid,dateKey,addDays,num,round,esc as E,MEALS,nutrients,NAMES,totals,recipeTotal,fresh,blankDay,normalize,productFood,maintenance,recordToken,compareAndSave,StaleDiaryError} from './core.js';
 const $=s=>document.querySelector(s), main=$('#main'), dlg=$('#dialog');
-let state, selected=dateKey(), tab='today', writeQueue=Promise.resolve(), db, installEvent, cameraStop;
+let state, selected=dateKey(), tab='today', writeQueue=Promise.resolve(), db, installEvent, cameraStop, currentToken='empty', stale=false;
 const fmt=n=>Math.round(n).toLocaleString('en-AU');
 const pretty=d=>new Date(d+'T12:00:00').toLocaleDateString('en-AU',{weekday:'short',day:'numeric',month:'short',year:'numeric'});
 const day=(date=selected)=>state.days[date]||(state.days[date]=blankDay());
@@ -10,14 +10,35 @@ const pct=(a,b)=>num(b)>0?Math.max(0,Math.min(100,100*num(a)/num(b))):0;
 function notice(text,error=false){const n=$('#notice');n.className='notice'+(error?' error':'');n.textContent=text;clearTimeout(notice.timer);notice.timer=setTimeout(()=>{n.className='';n.textContent=''},5100)}
 function openDB(){return new Promise((resolve,reject)=>{const req=indexedDB.open('stride-fit-private:'+location.pathname.replace(/index\.html$/,'').replace(/\/$/,'')+'/',1);req.onupgradeneeded=()=>req.result.createObjectStore('storage');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
 function getDB(){return new Promise((resolve,reject)=>{const req=db.transaction('storage').objectStore('storage').get('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
-function putDB(snapshot){return new Promise((resolve,reject)=>{const tx=db.transaction('storage','readwrite');tx.objectStore('storage').put(snapshot,'state');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)})}
-function save(message){const snapshot=structuredClone(state);writeQueue=writeQueue.catch(()=>{}).then(()=>putDB(snapshot));return writeQueue.then(()=>{if(message)notice(message)}).catch(e=>{notice('Could not save on this device. Export a backup before closing.',true);throw e})}
-async function change(fn,message){try{fn();await save(message);render()}catch(e){console.error(e)}}
+function showStale(){
+ stale=true;
+ const message='Another Stride window saved newer data. This window’s last change was not saved. Note any unsaved details, then reload the latest diary and enter them again.';
+ const warning=$('#storage-warning');warning.hidden=false;
+ warning.innerHTML='<strong>Diary changed in another window</strong><p>'+E(message)+'</p><button type="button" class="primary small" data-action="reload-latest">Reload latest diary</button>';
+ if(dlg.open&&!dlg.querySelector('.stale-modal')){
+  const note=document.createElement('div');note.className='note stale-modal';note.setAttribute('role','alert');
+  note.innerHTML=E(message)+'<div class="btnrow"><button type="button" class="primary small" data-action="reload-latest">Reload latest diary</button></div>';
+  dlg.querySelector('.modal-head')?.after(note);
+ }
+}
+function save(message){
+ const snapshot=structuredClone(state);
+ writeQueue=writeQueue.catch(()=>{}).then(async()=>{
+  if(stale)throw new StaleDiaryError();
+  currentToken=await compareAndSave(db,snapshot,currentToken);
+ });
+ return writeQueue.then(()=>{if(message)notice(message)}).catch(e=>{
+  if(e instanceof StaleDiaryError)showStale();
+  else notice('Could not save on this device. Export a backup before closing.',true);
+  throw e
+ });
+}
+async function change(fn,message){try{if(stale){showStale();return}fn();await save(message);render()}catch(e){console.error(e)}}
 function form(label,name,value='',type='text',extra=''){return '<label>'+E(label)+'<input name="'+E(name)+'" type="'+type+'" value="'+val(value)+'" '+extra+'></label>'}
 function select(label,name,opts,current){return '<label>'+E(label)+'<select name="'+E(name)+'">'+opts.map(o=>{const a=Array.isArray(o)?o:[o,o];return '<option value="'+E(a[0])+'"'+(String(a[0])===String(current)?' selected':'')+'>'+E(a[1])+'</option>'}).join('')+'</select></label>'}
 function area(label,name,value=''){return '<label>'+E(label)+'<textarea name="'+E(name)+'">'+E(value)+'</textarea></label>'}
 function submit(text='Save'){return '<button class="primary submit" type="submit">'+E(text)+'</button>'}
-function modal(title,body,onSubmit){stopCamera();if(dlg.open)dlg.close();dlg.innerHTML='<div class="modal"><div class="modal-head"><h2>'+E(title)+'</h2><button class="ghost" data-action="close" aria-label="Close">×</button></div>'+body+'</div>';dlg.showModal();if(onSubmit){const f=dlg.querySelector('form');f?.addEventListener('submit',async e=>{e.preventDefault();const btn=f.querySelector('[type=submit]');if(btn)btn.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(f)),f)}catch(err){notice(err.message||'Could not save. Please try again.',true)}finally{if(btn)btn.disabled=false}})}}
+function modal(title,body,onSubmit){stopCamera();if(dlg.open)dlg.close();dlg.innerHTML='<div class="modal"><div class="modal-head"><h2>'+E(title)+'</h2><button class="ghost" data-action="close" aria-label="Close">×</button></div>'+body+'</div>';dlg.showModal();if(stale)showStale();if(onSubmit){const f=dlg.querySelector('form');f?.addEventListener('submit',async e=>{e.preventDefault();const btn=f.querySelector('[type=submit]');if(btn)btn.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(f)),f)}catch(err){notice(err.message||'Could not save. Please try again.',true)}finally{if(btn)btn.disabled=false}})}}
 function close(){stopCamera();if(dlg.open)dlg.close()}
 dlg.addEventListener('close',stopCamera);
 function stopCamera(){if(cameraStop){cameraStop();cameraStop=null}}
@@ -62,7 +83,7 @@ function download(){const blob=new Blob([JSON.stringify(state,null,2)],{type:'ap
 function installHelp(){modal('Install Stride','<p>Open the deployed HTTPS link in your normal phone browser.</p><p><b>Android / Chrome:</b> open the browser menu and choose Install app or Add to Home screen when available.</p><p><b>iPhone / Safari:</b> use Share → Add to Home Screen.</p><p class="note">The first visit needs internet. After installation the core app works offline. Food searches need internet. Data is specific to this browser/app origin, not automatically synced.</p>')}
 function deleteOne(arr,id,label){if(!confirm('Remove this '+label+'?'))return;return change(()=>{const i=arr.findIndex(x=>x.id===id);if(i>=0)arr.splice(i,1)},label+' removed')}
 document.addEventListener('click',async e=>{const b=e.target.closest('button[data-action],button[data-tab]');if(!b)return;if(b.dataset.tab){go(b.dataset.tab);return}const a=b.dataset.action,id=b.dataset.id,meal=b.dataset.meal||'Breakfast';const d=readDay();try{switch(a){
-case 'close':close();break;case 'prev':selected=addDays(selected,-1);render();break;case 'next':selected=addDays(selected,1);render();break;case 'today':selected=dateKey();render();break;
+case 'close':close();break;case 'reload-latest':if(confirm('Discard unsaved changes in this window and reload the latest saved diary?'))location.reload();break;case 'prev':selected=addDays(selected,-1);render();break;case 'next':selected=addDays(selected,1);render();break;case 'today':selected=dateKey();render();break;
 case 'settings':settings();break;case 'plan-tab':go('plan');break;
 case 'food-open':chooseFood(meal);break;case 'manual':foodEditor({},'log',meal);break;case 'search-food':lookupModal(false,meal);break;case 'barcode':lookupModal(true,meal);break;case 'scan':await scan(meal);break;case 'product-use':if(results[num(id)])foodEditor(results[num(id)],'log',meal);break;
 case 'food-edit':foodEditor(d.meals.find(x=>x.id===id)||{},'log',meal);break;case 'food-delete':await deleteOne(d.meals,id,'food entry');break;
@@ -83,5 +104,5 @@ window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installEven
 $('#install').addEventListener('click',async()=>{if(installEvent){await installEvent.prompt();await installEvent.userChoice;installEvent=null;$('#install').hidden=true}else installHelp()});
 window.addEventListener('appinstalled',()=>{installEvent=null;$('#install').hidden=true});
 window.addEventListener('hashchange',()=>state&&go(location.hash.slice(1)));
-async function init(){try{db=await openDB();const raw=await getDB();state=raw?normalize(raw):fresh();if(!raw)await save();go(location.hash.slice(1)||'today');if(!raw)notice('Welcome! Set your profile and goals in Settings.')}catch(e){main.innerHTML='<div class="card"><h2>Storage unavailable</h2><p>Open Stride in a normal browser window with local site storage enabled. Your data cannot safely be saved in this session.</p></div>';console.error(e)}}
+async function init(){try{db=await openDB();const raw=await getDB();currentToken=recordToken(raw);state=raw?normalize(raw):fresh();go(location.hash.slice(1)||'today');if(!raw)notice('Welcome! Set your profile and goals in Settings.')}catch(e){main.innerHTML='<div class="card"><h2>Storage unavailable</h2><p>Open Stride in a normal browser window with local site storage enabled. Your data cannot safely be saved in this session.</p></div>';console.error(e)}}
 init();if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(e=>console.warn('Offline installation unavailable',e));
