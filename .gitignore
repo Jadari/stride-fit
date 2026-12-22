@@ -1,0 +1,5 @@
+stride-private-*.json
+*starter*.json
+*.log
+node_modules/
+.DS_Store
